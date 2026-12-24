@@ -827,7 +827,7 @@
       event.preventDefault(); const form=event.currentTarget; const fd=new FormData(form); const profileRow=profiles.find(item=>item.id===fd.get("profile_id"));
       if(!profileRow) return toast("Selecione um usuário válido.", true);
       try {
-        await query(supabase.from("investors").insert({profile_id:profileRow.id,name:profileRow.name,email:profileRow.email,share_percent:0,capital_investido:0,active:true}));
+        await query(supabase.from("investors").insert({profile_id:profileRow.id,name:profileRow.name,email:profileRow.email,active:true}));
         const permissions={...(profileRow.permissions||{}),"dashboard.read":true,"investors.read":true};
         await query(supabase.from("profiles").update({permissions}).eq("id",profileRow.id));
         toast("Vínculo de investidor criado. O perfil original foi preservado."); await renderEmployees();
@@ -1013,7 +1013,7 @@
         const existingProfile=await supabase.from("profiles").select("id,permissions,role").eq("email",email).maybeSingle();
         if(existingProfile.error)throw existingProfile.error;
         const profileId=existingProfile.data?.id||null;
-        const inserted=await query(supabase.from("investors").insert({name,email,profile_id:profileId,share_percent:0,capital_investido:0,active:true}).select("id").single());
+        const inserted=await query(supabase.from("investors").insert({name,email,profile_id:profileId,active:true}).select("id").single());
         createdInvestorId=inserted.id;
         if(profileId){
           const permissions={...(existingProfile.data.permissions||{}),"dashboard.read":true,"investors.read":true};
