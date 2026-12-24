@@ -55,3 +55,15 @@ Desativar produto é uma exclusão lógica para preservar o histórico de vendas
 - Fotos de produtos são gravadas no Supabase Storage. Os pedidos são gravados no Supabase antes de abrir o link `wa.me`.
 - Para publicar outro ambiente, atualize as URLs de autenticação e os valores públicos em `config.js`.
 - A integração só estará operacional depois de aplicar a migração e inserir os dados corretos do projeto em `config.js`. Não há dados de demonstração embutidos.
+
+## Atualização de manutenção (24/12/2026)
+
+- O `app.js` foi consolidado para remover as cópias repetidas das funções e inicializar o cliente com `window.supabase` (biblioteca UMD carregada no `index.html`).
+- O PDV passou a pesquisar também pela marca, ocultar variações sem estoque, impedir quantidades acima do saldo e validar valor recebido, desconto e troco antes de chamar `finalize_sale`.
+- O relatório de vendas passou a exibir investidor, valor, custo, comissão e líquido, com filtro de investidor e exportação.
+- A tela Equipe ganhou promoção para investidor por vínculo em `investors` e permissões adicionais, sem alterar `profiles.role`.
+- A visão de investidores ganhou seletor para gerente e exibição de movimentos de aporte/distribuição.
+
+**Atenção antes de publicar:** o ZIP recebido não continha a pasta `supabase/`, a migração SQL nem o código da função `finalize_sale` ou da Edge Function `invite-user`. Portanto, não foi possível confirmar os nomes e tipos exatos dos parâmetros RPC, a persistência do valor bruto recebido/troco ou as políticas RLS. A chamada atual de `finalize_sale` mantém `amount` como valor devido (não inclui o excedente entregue em dinheiro), pois enviar o valor recebido como pagamento faria o total dos pagamentos divergir do total da venda. Para persistir também o valor entregue e o troco, a função SQL precisa expor campos/parâmetros próprios.
+
+Algumas telas que já eram referenciadas pelo roteador, mas não estavam implementadas no ZIP original (catálogo público, pedidos, usuários/permissões e histórico de atividades), exibem uma mensagem de indisponibilidade em vez de lançar erro. A validação realizada nesta entrega foi de sintaxe JavaScript e integridade do ZIP; não houve teste autenticado no navegador nem teste contra o banco Supabase.
