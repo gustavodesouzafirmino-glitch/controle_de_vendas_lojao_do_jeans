@@ -53,6 +53,8 @@
   let supabase;
   let authUser = null;
   let profile = null;
+  let investorAccount = null;
+  let employeeAccount = null;
   let currentRoute = "";
   let posItems = [];
   let cachedProducts = [];
@@ -71,10 +73,19 @@
   const money = (value) => new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" }).format(Number(value || 0));
   const dateTime = (value) => value ? new Date(value).toLocaleString("pt-BR") : "—";
   const dateOnly = (value) => value ? new Date(value).toLocaleDateString("pt-BR") : "—";
-  const userRole = () => profile?.role || "CUSTOMER";
+  const userRole = () => String(profile?.role || "CUSTOMER").toUpperCase();
+  const isManager = () => userRole() === "MANAGER";
+  const isInvestorAccount = () => Boolean(investorAccount?.id);
+  const hasInvestorAccess = () => isInvestorAccount() || userRole() === "INVESTOR" || profile?.permissions?.["investors.read"] === true;
   const has = (permission) => {
     if (!profile?.active) return false;
-    if (userRole() === "MANAGER") return true;
+    if (isManager()) return true;
+    // Investor access is additive: a seller keeps their original role and seller permissions.
+    if (hasInvestorAccess() && [
+      "dashboard.read", "products.read", "sales.read.all", "commissions.read.all",
+      "finance.read", "investors.read", "reports.read", "stock.read"
+    ].includes(permission)) return true;
+    if (isInvestorAccount() && ["products.create", "products.edit.own", "products.cost.read", "products.cost.manage"].includes(permission)) return true;
     if (userRole() === "SELLER") return ["sales.create", "sales.read.own", "products.read", "commissions.read.own", "payments.read.own"].includes(permission) || profile.permissions?.[permission] === true;
     return profile.permissions?.[permission] === true;
   };
@@ -100,7 +111,8 @@
       "not authorized": "Seu perfil não tem permissão para esta operação.",
       "insufficient stock": "Estoque insuficiente para concluir esta operação.",
       "payment total does not match sale": "A soma dos pagamentos deve ser igual ao total da venda.",
-      "discount requires manager": "Desconto somente com autorização do gerente."
+      "discount requires manager": "Desconto somente com autorização do gerente.",
+      "cash register must be open before accepting cash": "Abra o caixa antes de receber pagamentos em dinheiro."
     };
     const match = Object.keys(known).find((key) => message.toLowerCase().includes(key.toLowerCase()));
     return match ? known[match] : message;
@@ -176,7 +188,7 @@
 
   function roleHome() {
     if (userRole() === "MANAGER") return "#admin";
-    if (userRole() === "INVESTOR") return "#investor";
+    if (hasInvestorAccess()) return "#investor";
     if (userRole() === "SELLER") return "#vendedor";
     return "#loja";
   }
@@ -203,8 +215,9 @@
   function permittedRoute(route) {
     const meta = routeMeta[route];
     if (!meta || !has(meta.permission)) return false;
-    if (userRole() === "SELLER" && ["admin", "financeiro", "equipe", "usuarios", "atividade"].includes(route)) return false;
-    if (userRole() === "INVESTOR" && ["equipe", "atividade"].includes(route)) return false;
+    if (userRole() === "SELLER" && ["admin", "equipe", "usuarios", "atividade"].includes(route)) return false;
+    if (userRole() === "SELLER" && route === "financeiro" && !hasInvestorAccess()) return false;
+    if (isInvestorAccount() && ["equipe", "atividade", "usuarios"].includes(route)) return false;
     return true;
   }
 
@@ -221,7 +234,7 @@
   function appShell(route) {
     const title = routeMeta[route]?.title || "Gestão comercial";
     const initials = (profile?.name || "U").trim().split(/\s+/).slice(0,2).map((part) => part[0]).join("").toUpperCase();
-    app.innerHTML = `<div class="app-shell"><aside class="sidebar" id="sidebar"><a class="brand" href="${roleHome()}"><span class="brand-mark">LJ</span><span><b>LOJÃO DO JEANS</b><small>GESTÃO COMERCIAL</small></span></a>${navigation()}<div class="side-bottom"><button class="nav-link" data-route="loja">${icons.store}<span>Catálogo público</span></button><button class="nav-link" id="logout">${icons.logout}<span>Sair do sistema</span></button></div></aside><main class="main"><header class="topbar"><div class="top-left"><button class="button light hamburger" id="menu-button" aria-label="Abrir menu">☰</button><span class="topbar-title">${esc(title)}</span></div><div class="top-right"><span class="role-pill">${roleNames[userRole()]}</span><div class="user-chip"><span class="avatar">${esc(initials)}</span><span>${esc(profile?.name || profile?.email)}</span></div></div></header><section class="content" id="page-content"><div class="empty">Carregando dados...</div></section></main></div>`;
+    app.innerHTML = `<a class="skip-link" href="#page-content">Pular para o conteúdo</a><div class="app-shell"><aside class="sidebar" id="sidebar" aria-label="Menu principal"><a class="brand" href="${roleHome()}"><span class="brand-mark">LJ</span><span><b>LOJÃO DO JEANS</b><small>GESTÃO COMERCIAL</small></span></a>${navigation()}<div class="side-bottom"><button class="nav-link" data-route="loja">${icons.store}<span>Catálogo público</span></button><button class="nav-link" id="logout">${icons.logout}<span>Sair do sistema</span></button></div></aside><main class="main"><header class="topbar"><div class="top-left"><button class="button light hamburger" id="menu-button" aria-label="Abrir menu">☰</button><span class="topbar-title">${esc(title)}</span></div><div class="top-right"><span class="role-pill">${roleNames[userRole()]}</span><div class="user-chip"><span class="avatar">${esc(initials)}</span><span>${esc(profile?.name || profile?.email)}</span></div></div></header><section class="content" id="page-content"><div class="empty">Carregando dados...</div></section></main></div>`;
     document.querySelectorAll("[data-route]").forEach((button) => button.addEventListener("click", () => {
       if (button.dataset.route === "loja") location.hash = "#loja";
       else location.hash = `#${button.dataset.route}`;
@@ -329,8 +342,19 @@
   async function loadIdentity() {
     const { data: { user } } = await supabase.auth.getUser();
     authUser = user;
-    if (!user) { profile = null; return; }
+    if (!user) { profile = null; investorAccount = null; employeeAccount = null; return; }
     profile = await query(supabase.from("profiles").select("id,name,email,role,permissions,active,phone").eq("id", user.id).single());
+    const canCheckInvestorLink = userRole() === "MANAGER" || userRole() === "INVESTOR" || profile.permissions?.["investors.read"] === true;
+    const [investorResult, employeeResult] = await Promise.all([
+      canCheckInvestorLink
+        ? supabase.from("investors").select("id,profile_id,name,email,active").eq("profile_id", user.id).eq("active", true).maybeSingle()
+        : Promise.resolve({data:null,error:null}),
+      supabase.from("employees").select("id,profile_id,job_title,hire_date,compensation_type,agreed_amount,pay_frequency,active").eq("profile_id", user.id).eq("active", true).maybeSingle()
+    ]);
+    if (investorResult.error) { console.warn("Não foi possível carregar vínculo de investidor:", investorResult.error); investorAccount = null; }
+    else investorAccount = investorResult.data || null;
+    if (employeeResult.error) { console.warn("Não foi possível carregar cadastro de remuneração:", employeeResult.error); employeeAccount = null; }
+    else employeeAccount = employeeResult.data || null;
   }
 
   async function startRealtime() {
@@ -373,7 +397,8 @@
       salesAllowed ? getSales(300) : Promise.resolve([]),
       has("products.read") ? getProducts(false) : Promise.resolve([])
     ]);
-    const valid = sales.filter((sale) => sale.status === "COMPLETED");
+    const scopedSales = has("sales.read.all") ? sales : sales.filter(sale => sale.seller_id === authUser.id);
+    const valid = scopedSales.filter((sale) => sale.status === "COMPLETED");
     const now = new Date();
     const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     const startMonth = new Date(now.getFullYear(), now.getMonth(), 1);
@@ -393,7 +418,9 @@
     if (commissions.error) throw commissions.error;
     if (orders.error) throw orders.error;
     const expenseTotal = (expenses.data || []).reduce((sum, item) => sum + Number(item.amount), 0);
-    const pendingCommission = (commissions.data || []).filter((item) => !item.paid_at).reduce((sum, item) => sum + Number(item.amount), 0);
+    const commissionRows = commissions.data || [];
+    const pendingCommission = commissionRows.filter((item) => !item.paid_at).reduce((sum, item) => sum + Number(item.amount), 0);
+    const todayCommission = commissionRows.filter(item => new Date(item.created_at) >= today && !item.reversed_at).reduce((sum,item) => sum + Number(item.amount),0);
     const units = products.reduce((sum, product) => sum + product.variants.reduce((total, variant) => total + Number(variant.quantity), 0), 0);
     const lowStock = products.filter((product) => product.variants.reduce((total, variant) => total + Number(variant.quantity), 0) <= Number(product.minimum_stock)).length;
     const expensesAllowed = has("finance.read");
@@ -405,7 +432,8 @@
       ] : [stat("Vendas", "Restrito", "Solicite sales.read.own ou sales.read.all")]),
       ...(expensesAllowed ? [stat("Lucro bruto do mês", salesAllowed ? money(grossProfit) : "—", "Receita menos custo das peças")] : []),
       ...(expensesAllowed ? [stat("Despesas do mês", money(expenseTotal), "Registros financeiros do período")] : []),
-      ...(userRole() === "SELLER" ? [stat("Comissão pendente", money(pendingCommission), "Vendas próprias não pagas")] : []),
+      ...(employeeAccount || userRole() === "SELLER" ? [stat("Comissão pendente", money(pendingCommission), "Vendas próprias ainda não pagas"), stat("Comissão de hoje", money(todayCommission), "Gerada nas vendas de hoje")] : []),
+      ...(employeeAccount ? [stat("Valor contratado", money(employeeAccount.agreed_amount), `${({DAILY:"Diária",WEEKLY:"Semanal",FORTNIGHTLY:"Quinzenal",MONTHLY:"Mensal"}[employeeAccount.pay_frequency] || "Periodicidade não definida")} · ${({COMMISSION:"Comissão",FIXED:"Fixo",FIXED_COMMISSION:"Fixo + comissão",DAILY:"Diária"}[employeeAccount.compensation_type] || "Remuneração")}`)] : []),
       ...(has("stock.read") ? [stat("Peças em estoque", units.toLocaleString("pt-BR"), `${lowStock} produtos no mínimo ou abaixo`)] : []),
       ...(has("orders.read") ? [stat("Pedidos novos", (orders.data || []).length.toLocaleString("pt-BR"), "Aguardando atendimento")] : [])
     ].join("");
@@ -431,11 +459,16 @@
   }
 
   async function renderProducts() {
+    const canAssignInvestor = isManager() || isInvestorAccount();
     const [products, categories, brands, investors] = await Promise.all([
       getProducts(false, productSearch),
       query(supabase.from("categories").select("id,name").eq("active", true).order("name")),
       query(supabase.from("brands").select("id,name").eq("active", true).order("name")),
-      userRole() === "MANAGER" ? query(supabase.from("investors").select("id,name,email,active").eq("active", true).order("name")) : Promise.resolve([])
+      canAssignInvestor
+        ? (isManager()
+          ? query(supabase.from("investors").select("id,name,email,profile_id,active").eq("active", true).order("name"))
+          : Promise.resolve(investorAccount ? [investorAccount] : []))
+        : Promise.resolve([])
     ]);
     cachedProducts = products;
     cachedCategories = categories;
@@ -443,10 +476,10 @@
     const action = canManage ? `<div style="display:flex;gap:6px;flex-wrap:wrap">${has("products.edit")?'<button class="button light" id="new-category">+ Categoria</button>':""}${has("products.create")?'<button class="button yellow" id="new-product">+ Novo produto</button>':""}</div>` : "";
     document.getElementById("page-content").innerHTML = `${pageHead("Produtos", "Gerente: todos os produtos. Investidor: produtos cadastrados por ele, conforme suas permissões.", action)}<div class="panel"><div class="panel-body" style="padding-top:15px"><div class="toolbar"><label class="search"><input id="product-search" placeholder="Pesquisar código, nome ou marca..." value="${esc(productSearch)}"></label><button class="button light" id="export-products">Exportar Excel</button></div><div class="table-wrap"><table><thead><tr><th>Produto</th><th>Código</th><th>Categoria / marca</th><th>Preço</th>${has("products.cost.read") ? "<th>Custo</th>" : ""}<th>Estoque</th><th>Catálogo</th>${canManage ? "<th>Ações</th>" : ""}</tr></thead><tbody>${products.map((product) => {
       const total = product.variants.reduce((sum, variant) => sum + Number(variant.quantity), 0);
-      const owner = product.created_by === authUser.id;
-      const canEditThis = userRole() === "MANAGER" || (userRole() === "INVESTOR" && owner && (has("products.edit") || has("products.edit.own")));
-      const canDeleteThis = userRole() === "MANAGER" || (userRole() === "INVESTOR" && owner && has("products.delete.own"));
-      const ownerLabel = userRole()==="MANAGER" ? `Por ${product.created_by_name||"loja"}` : userRole()==="INVESTOR" ? (owner?"Seu produto":`De ${product.created_by_name||"outro investidor"}`) : "";
+      const owner = Boolean(investorAccount && product.investor_id === investorAccount.id);
+      const canEditThis = isManager() || (owner && has("products.edit.own"));
+      const canDeleteThis = isManager() || (owner && has("products.delete.own"));
+      const ownerLabel = isManager() ? `Investidor: ${product.investor_name||"não vinculado"}` : isInvestorAccount() ? (owner?"Seu produto":"Produto de outro investidor") : "";
       return `<tr><td><div class="primary-text">${esc(product.name)}</div><div class="sub-text">${esc(product.audience)}${ownerLabel?` · ${esc(ownerLabel)}`:""}</div></td><td>${esc(product.code)}</td><td>${esc(product.category_name || "—")} · ${esc(product.brand_name || "—")}</td><td>${money(product.sale_price)}</td>${has("products.cost.read") ? `<td>${money(product.cost_price)}</td>` : ""}<td>${total}</td><td><span class="badge ${product.published ? "" : "warn"}">${product.published ? "Publicado" : "Rascunho"}</span></td>${canManage ? `<td>${canEditThis?`<button class="button light" data-edit-product="${esc(product.id)}">Editar</button>`:"—"}${canDeleteThis?`<button class="button danger" data-disable-product="${esc(product.id)}">Desativar</button>`:""}</td>` : ""}</tr>`;
     }).join("") || `<tr><td colspan="8" class="empty">Nenhum produto encontrado. Cadastre o primeiro produto pelo botão acima.</td></tr>`}</tbody></table></div></div></div>`;
     document.getElementById("product-search").addEventListener("input", (event) => {
@@ -454,7 +487,7 @@
       clearTimeout(window.productSearchTimer);
       window.productSearchTimer = setTimeout(() => renderProducts().catch((error) => toast(friendlyError(error), true)), 250);
     });
-    document.getElementById("new-product")?.addEventListener("click", () => showProductForm(null, categories, brands, investors));
+    document.getElementById("new-product")?.addEventListener("click", () => showProductForm(null, categories, brands, investors, canAssignInvestor));
     document.getElementById("new-category")?.addEventListener("click", async () => {
       const name = prompt("Nome da nova categoria:");
       if (!name?.trim()) return;
@@ -474,7 +507,7 @@
     })), "Produtos"));
     document.querySelectorAll("[data-edit-product]").forEach((button) => button.addEventListener("click", () => {
       const product = products.find((item) => item.id === button.dataset.editProduct);
-      showProductForm(product, categories, brands, investors);
+      showProductForm(product, categories, brands, investors, canAssignInvestor);
     }));
     document.querySelectorAll("[data-disable-product]").forEach((button) => button.addEventListener("click", async () => {
       if (!confirm("Desativar este produto? Ele será removido do catálogo, mas seu histórico será preservado.")) return;
@@ -486,10 +519,13 @@
     }));
   }
 
-  function showProductForm(product, categories, brands, investors = []) {
+  function showProductForm(product, categories, brands, investors = [], canAssignInvestor = userRole() === "MANAGER") {
     productModalId = product?.id || null;
     const categoryOptions = categories.map((item) => `<option value="${esc(item.id)}" ${item.id === product?.category_id ? "selected" : ""}>${esc(item.name)}</option>`).join("");
-    const investorOptions = investors.map((item) => `<option value="${esc(item.id)}" ${item.id === product?.investor_id ? "selected" : ""}>${esc(item.name)}</option>`).join("");
+    const investorOptions = investors.map((item) => `<option value="${esc(item.id)}" ${item.id === product?.investor_id ? "selected" : ""}>${esc(item.name)}${item.email ? ` · ${esc(item.email)}` : ""}</option>`).join("");
+    const investorField = canAssignInvestor ? (isManager()
+      ? `<div class="field"><label for="product-investor">Investidor responsável</label><select id="product-investor" name="investor_id" ${!product && investors.length ? "required" : ""}><option value="">${investors.length ? "Selecione o investidor" : "Sem investidores cadastrados"}</option>${investorOptions}</select>${investors.length ? '<small class="muted">Selecione o dono deste produto. As vendas serão atribuídas a ele.</small>' : '<small class="muted">Cadastre um investidor na tela Investidores.</small>'}</div>`
+      : `<div class="field"><label>Investidor responsável</label><input value="${esc(investorAccount?.name || "Sua conta de investidor")}" disabled><input type="hidden" name="investor_id" value="${esc(investorAccount?.id || "")}"><small class="muted">O produto será vinculado à sua conta.</small></div>`) : "";
     const variants = product?.variants?.length ? product.variants : [{ color: "", size: "", quantity: 0 }];
     const canManageCost = has("products.cost.manage") || userRole() === "MANAGER";
     const costField = canManageCost
@@ -497,7 +533,7 @@
       : product
         ? `<div class="field"><label>Custo de aquisição</label><input type="hidden" name="cost_price" value="0"><span class="muted">${has("products.cost.read") ? money(product.cost_price) : "Preservado; sem permissão para visualizar."}</span></div>`
         : `<div class="field"><label>Preço de custo (R$)</label><input type="hidden" name="cost_price" value="0"><span class="error">Peça ao gerente para habilitar a permissão de cadastrar custos do produto.</span></div>`;
-    document.body.insertAdjacentHTML("beforeend", `<div class="modal-backdrop" id="product-modal"><form class="modal" id="product-form"><div class="modal-head"><h2>${product ? "Editar produto" : "Cadastrar produto"}</h2><button type="button" class="button light" id="close-product">Fechar</button></div><div class="form-grid"><div class="field"><label>Código numérico</label><input name="code" required pattern="[0-9]+" value="${esc(product?.code || "")}" ${product ? "readonly" : ""}></div><div class="field"><label>Nome</label><input name="name" required value="${esc(product?.name || "")}"></div><div class="field"><label>Categoria</label><select name="category_id"><option value="">Sem categoria</option>${categoryOptions}</select></div><div class="field"><label>Marca</label><input name="brand_name" required value="${esc(product?.brand_name || "")}" placeholder="Digite o nome da marca"></div><div class="field"><label>Público</label><select name="audience"><option ${product?.audience === "Masculino" ? "selected" : ""}>Masculino</option><option ${product?.audience === "Feminino" ? "selected" : ""}>Feminino</option><option ${!product || product?.audience === "Unissex" ? "selected" : ""}>Unissex</option></select></div>${userRole() === "MANAGER" ? `<div class="field"><label>Investidor</label><select name="investor_id"><option value="">Sem investidor</option>${investorOptions}</select></div>` : ""}<div class="field"><label>Fornecedor</label><input name="supplier_id" placeholder="ID do fornecedor (opcional)" value="${esc(product?.supplier_id || "")}"></div><div class="field"><label>Preço de venda (R$)</label><input name="sale_price" type="number" step=".01" min=".01" required value="${esc(product?.sale_price || "")}"></div>${costField}<div class="field"><label>Estoque mínimo</label><input name="minimum_stock" type="number" min="0" step="1" value="${esc(product?.minimum_stock || 0)}"></div><div class="field"><label>Foto do produto</label><input name="image" type="file" accept="image/png,image/jpeg,image/webp"></div><div class="field full"><label>Descrição</label><textarea name="description">${esc(product?.description || "")}</textarea></div><div class="field"><label><input name="published" type="checkbox" ${product?.published ? "checked" : ""}> Publicar no catálogo</label></div><div class="field full"><label>Tamanhos e cores</label><div class="stack" id="variant-fields">${variants.map((variant) => variantEditor(variant, Boolean(product))).join("")}</div><button class="button light" type="button" id="add-variant" style="margin-top:8px">+ Adicionar tamanho/cor</button><small class="muted">O estoque existente não é alterado por esta tela. Use o módulo Estoque para movimentações.</small></div></div><div class="error" id="product-error"></div><div style="display:flex;justify-content:flex-end;gap:8px;margin-top:15px"><button class="button blue" type="submit" ${!product && !canManageCost ? "disabled" : ""}>SALVAR PRODUTO</button></div></form></div>`);
+    document.body.insertAdjacentHTML("beforeend", `<div class="modal-backdrop" id="product-modal"><form class="modal" id="product-form"><div class="modal-head"><h2>${product ? "Editar produto" : "Cadastrar produto"}</h2><button type="button" class="button light" id="close-product">Fechar</button></div><div class="form-grid"><div class="field"><label>Código numérico</label><input name="code" required pattern="[0-9]+" value="${esc(product?.code || "")}" ${product ? "readonly" : ""}></div><div class="field"><label>Nome</label><input name="name" required value="${esc(product?.name || "")}"></div><div class="field"><label>Categoria</label><select name="category_id"><option value="">Sem categoria</option>${categoryOptions}</select></div><div class="field"><label>Marca</label><input name="brand_name" required value="${esc(product?.brand_name || "")}" placeholder="Digite o nome da marca"></div><div class="field"><label>Público</label><select name="audience"><option ${product?.audience === "Masculino" ? "selected" : ""}>Masculino</option><option ${product?.audience === "Feminino" ? "selected" : ""}>Feminino</option><option ${!product || product?.audience === "Unissex" ? "selected" : ""}>Unissex</option></select></div>${investorField}<div class="field"><label>Fornecedor</label><input name="supplier_id" placeholder="ID do fornecedor (opcional)" value="${esc(product?.supplier_id || "")}"></div><div class="field"><label>Preço de venda (R$)</label><input name="sale_price" type="number" step=".01" min=".01" required value="${esc(product?.sale_price || "")}"></div>${costField}<div class="field"><label>Estoque mínimo</label><input name="minimum_stock" type="number" min="0" step="1" value="${esc(product?.minimum_stock || 0)}"></div><div class="field"><label>Foto do produto</label><input name="image" type="file" accept="image/png,image/jpeg,image/webp"></div><div class="field full"><label>Descrição</label><textarea name="description">${esc(product?.description || "")}</textarea></div><div class="field"><label><input name="published" type="checkbox" ${product?.published ? "checked" : ""}> Publicar no catálogo</label></div><div class="field full"><label>Tamanhos e cores</label><div class="stack" id="variant-fields">${variants.map((variant) => variantEditor(variant, Boolean(product))).join("")}</div><button class="button light" type="button" id="add-variant" style="margin-top:8px">+ Adicionar tamanho/cor</button><small class="muted">O estoque existente não é alterado por esta tela. Use o módulo Estoque para movimentações.</small></div></div><div class="error" id="product-error"></div><div style="display:flex;justify-content:flex-end;gap:8px;margin-top:15px"><button class="button blue" type="submit" ${!product && !canManageCost ? "disabled" : ""}>SALVAR PRODUTO</button></div></form></div>`);
     const modal = document.getElementById("product-modal");
     document.getElementById("close-product").addEventListener("click", () => modal.remove());
     document.getElementById("add-variant").addEventListener("click", () => {
@@ -561,10 +597,10 @@
         minimum_stock: Number(formData.get("minimum_stock") || 0),
         published: formData.get("published") === "on",
         image_path: imagePath,
-        category_id: String(formData.get("category_id") || ""),
-        brand_id: String(brandId),
-        supplier_id: String(formData.get("supplier_id") || ""),
-        investor_id: String(formData.get("investor_id") || ""),
+        category_id: String(formData.get("category_id") || "") || null,
+        brand_id: brandId || null,
+        supplier_id: String(formData.get("supplier_id") || "") || null,
+        investor_id: String(formData.get("investor_id") || (productModalId ? cachedProducts.find(item => item.id === productModalId)?.investor_id : "") || "") || null,
         variants
       };
       await query(supabase.rpc("save_product", { p_product: input }));
@@ -579,6 +615,15 @@
 
   async function renderPOS() {
     const products = await getProducts(false);
+    let openCashRegister = null;
+    let cashRegisterReadable = true;
+    try {
+      const registers = await query(supabase.from("cash_registers").select("id,opened_at,opening_amount,status").eq("status","OPEN").order("opened_at",{ascending:false}).limit(1));
+      openCashRegister = registers?.[0] || null;
+    } catch (registerError) {
+      cashRegisterReadable = false;
+      console.warn("Não foi possível consultar o caixa no PDV:", registerError);
+    }
     const available = products.flatMap(product => (product.variants || []).filter(variant => Number(variant.quantity) > 0).map(variant => ({ ...variant, product })));
     const search = productSearch.trim().toLocaleLowerCase("pt-BR");
     const rows = available.filter(variant =>
@@ -595,11 +640,26 @@
       ${posItems.map((item,index) => `<div class="row"><div><div class="primary-text">${esc(item.product.name)}</div><div class="sub-text">${esc(item.product.brand_name || "—")} · ${esc(item.color)} / ${esc(item.size)} · ${money(item.product.sale_price)}</div><div style="display:flex;gap:5px;margin-top:6px"><button class="button light" data-pos-qty="${index}" data-delta="-1">−</button><b style="padding:6px">${item.quantity}</b><button class="button light" data-pos-qty="${index}" data-delta="1">+</button><button class="button danger" data-pos-remove="${index}">Remover</button></div></div><b>${money(item.quantity * Number(item.product.sale_price))}</b></div>`).join("") || `<div class="empty">Adicione um produto ao carrinho.</div>`}
       <div class="row"><span>Subtotal</span><b>${money(subtotal)}</b></div>
       ${userRole() === "MANAGER" ? `<div class="field" style="margin-top:10px"><label>Desconto autorizado (R$)</label><input id="sale-discount" type="number" min="0" max="${subtotal.toFixed(2)}" step=".01" value="0"></div>` : ""}
-      <div class="field" style="margin-top:10px"><label>Forma de pagamento</label><select id="sale-method"><option value="PIX">PIX</option><option value="CASH">Dinheiro</option><option value="CREDIT">Crédito</option><option value="DEBIT">Débito</option></select></div>
+      ${!openCashRegister ? `<div class="notice" style="margin:10px 0">${cashRegisterReadable ? "O caixa está fechado. PIX, débito e crédito continuam disponíveis; para receber em dinheiro, abra o caixa abaixo." : "Não foi possível confirmar o status do caixa. O pagamento em dinheiro ficará bloqueado até a consulta funcionar."}</div>${cashRegisterReadable ? `<form id="pos-open-register" class="toolbar"><label class="field">Fundo inicial do caixa (R$)<input name="opening_amount" type="number" min="0" step=".01" value="0" required></label><button class="button yellow">ABRIR CAIXA</button></form>` : ""}` : `<div class="notice" style="margin:10px 0">Caixa aberto · Fundo inicial ${money(openCashRegister.opening_amount)}.</div>`}
+      <div class="field" style="margin-top:10px"><label>Forma de pagamento</label><select id="sale-method"><option value="PIX">PIX</option><option value="CASH" ${!openCashRegister || !cashRegisterReadable ? "disabled" : ""}>Dinheiro${!openCashRegister ? " (abra o caixa primeiro)" : ""}</option><option value="CREDIT">Crédito</option><option value="DEBIT">Débito</option></select></div>
       <div class="field" id="installments-wrap" style="display:none;margin-top:8px"><label>Parcelas</label><select id="installments">${Array.from({length:12},(_,i)=>`<option value="${i+1}">${i+1}x</option>`).join("")}</select></div>
       <div class="field" style="margin-top:8px"><label>Valor recebido</label><input id="amount-received" type="number" min="0" step=".01" value="${subtotal.toFixed(2)}"></div><div class="row"><span>Troco</span><b id="change-due">${money(0)}</b></div>
       <button class="button yellow" id="complete-sale" style="width:100%;margin-top:12px" ${posItems.length ? "" : "disabled"}>FINALIZAR VENDA</button></div></section></div>`;
 
+    document.getElementById("pos-open-register")?.addEventListener("submit", async event => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      const button = form.querySelector("button");
+      button.disabled = true;
+      try {
+        const fd = new FormData(form);
+        const openingAmount = Number(fd.get("opening_amount"));
+        if (!Number.isFinite(openingAmount) || openingAmount < 0) throw new Error("Informe um fundo inicial válido.");
+        await query(supabase.from("cash_registers").insert({opened_by:authUser.id,opening_amount:openingAmount}));
+        toast("Caixa aberto. Pagamentos em dinheiro liberados.");
+        await renderPOS();
+      } catch(error) { toast(friendlyError(error),true); button.disabled = false; }
+    });
     const searchInput = document.getElementById("pos-search");
     searchInput.addEventListener("input", event => { productSearch = event.target.value; renderPOS().catch(error => toast(friendlyError(error), true)); });
     document.querySelectorAll("[data-add-pos]").forEach(button => button.addEventListener("click", () => {
@@ -633,6 +693,7 @@
       const button = event.currentTarget;
       const discountValue = Number(discountInput?.value || 0), total = Math.round((subtotal - discountValue) * 100) / 100;
       const received = Number(receivedInput.value), method = methodInput.value;
+      if (method === "CASH" && !openCashRegister) return toast("Abra o caixa antes de receber em dinheiro.", true);
       if (!posItems.length) return toast("Adicione produtos ao carrinho.", true);
       if (!Number.isFinite(discountValue) || discountValue < 0 || discountValue > subtotal) return toast("Desconto inválido.", true);
       if (!Number.isFinite(received) || received < 0 || (method === "CASH" && received < total)) return toast("Valor recebido insuficiente ou inválido.", true);
@@ -673,10 +734,12 @@
   }
 
   async function renderSales() {
-    const sales = await getSales(300);
-    const isManager = has("sales.read.all");
-    const rows = sales.map((sale) => `<tr><td><span class="primary-text">${esc(sale.number)}</span><div class="sub-text">${dateTime(sale.created_at)}</div></td><td>${esc(sale.seller_name)}</td><td>${sale.items.reduce((s,item)=>s+Number(item.quantity),0)} peças</td><td>${money(sale.total)}</td><td>${money(sale.commission_total)}</td><td><span class="badge ${sale.status==="CANCELLED"?"red":""}">${sale.status==="COMPLETED"?"Concluída":"Cancelada"}</span></td><td>${isManager&&sale.status==="COMPLETED"?`<button class="button danger" data-cancel-sale="${esc(sale.id)}">Cancelar</button>`:"—"}</td></tr>`).join("");
-    document.getElementById("page-content").innerHTML = `${pageHead("Vendas", isManager ? "Vendas da loja, pagamentos e histórico de cancelamentos." : "Somente suas vendas concluídas e canceladas.")}<div class="panel"><div class="panel-head"><h2>Histórico de vendas</h2><button id="export-sales" class="button light">Exportar Excel</button></div><div class="panel-body"><div class="table-wrap"><table><thead><tr><th>Venda</th><th>Vendedor</th><th>Itens</th><th>Total</th><th>Comissão</th><th>Status</th><th>Ação</th></tr></thead><tbody>${rows||`<tr><td colspan="7" class="empty">Nenhuma venda registrada.</td></tr>`}</tbody></table></div></div></div>`;
+    const salesResult = await getSales(300);
+    const canViewAllSales = has("sales.read.all");
+    const canCancelSales = userRole() === "MANAGER";
+    const sales = canViewAllSales ? salesResult : salesResult.filter(sale => sale.seller_id === authUser.id);
+    const rows = sales.map((sale) => `<tr><td><span class="primary-text">${esc(sale.number)}</span><div class="sub-text">${dateTime(sale.created_at)}</div></td><td>${esc(sale.seller_name)}</td><td>${sale.items.reduce((s,item)=>s+Number(item.quantity),0)} peças</td><td>${money(sale.total)}</td><td>${money(sale.commission_total)}</td><td><span class="badge ${sale.status==="CANCELLED"?"red":""}">${sale.status==="COMPLETED"?"Concluída":"Cancelada"}</span></td><td>${canCancelSales&&sale.status==="COMPLETED"?`<button class="button danger" data-cancel-sale="${esc(sale.id)}">Cancelar</button>`:"—"}</td></tr>`).join("");
+    document.getElementById("page-content").innerHTML = `${pageHead("Vendas", canViewAllSales ? "Vendas da loja e histórico de cancelamentos." : "Somente suas vendas concluídas e canceladas.")}<div class="panel"><div class="panel-head"><h2>Histórico de vendas</h2><button id="export-sales" class="button light">Exportar Excel</button></div><div class="panel-body"><div class="table-wrap"><table><thead><tr><th>Venda</th><th>Vendedor</th><th>Itens</th><th>Total</th><th>Comissão</th><th>Status</th><th>Ação</th></tr></thead><tbody>${rows||`<tr><td colspan="7" class="empty">Nenhuma venda registrada.</td></tr>`}</tbody></table></div></div></div>`;
     document.getElementById("export-sales").addEventListener("click",()=>downloadXlsx("vendas",sales.map(s=>({Venda:s.number,Data:dateTime(s.created_at),Vendedor:s.seller_name,Status:s.status,Total:Number(s.total),Comissão:Number(s.commission_total),...(has("finance.read")?{Custo:Number(s.cost_total)}:{})})),"Vendas"));
     document.querySelectorAll("[data-cancel-sale]").forEach((button)=>button.addEventListener("click",async()=>{
       const reason=prompt("Informe o motivo do cancelamento:");
@@ -688,6 +751,7 @@
 
   async function renderCommissions() {
     const isManager = has("commissions.read.all");
+    const canManagePayments = userRole() === "MANAGER" || profile.permissions?.["employees.manage"] === true;
     const salesAllowed=has("sales.read.own")||has("sales.read.all");
     const [commissions,sales,profiles]=await Promise.all([
       query(supabase.from("commissions").select("id,sale_id,seller_id,amount,paid_at,reversed_at,created_at").order("created_at",{ascending:false}).limit(500)),
@@ -695,12 +759,27 @@
       isManager ? query(supabase.from("profiles").select("id,name").eq("active",true)) : Promise.resolve([])
     ]);
     const visible = isManager ? commissions : commissions.filter(c=>c.seller_id===authUser.id);
+    const params = new URLSearchParams(location.hash.split("?")[1] || "");
+    const period = params.get("period") || "today";
+    const now = new Date();
+    const start = new Date(now.getFullYear(),now.getMonth(),now.getDate());
+    if(period==="week") start.setDate(start.getDate()-6);
+    else if(period==="fortnight") start.setDate(start.getDate()-13);
+    else if(period==="month") start.setDate(1);
+    else if(period==="all") start.setTime(0);
+    const filtered = visible.filter(c => !c.reversed_at && (period==="all" || new Date(c.created_at)>=start));
     const saleById=new Map(sales.map(s=>[s.id,s]));
     const profileById=new Map(profiles.map(p=>[p.id,p]));
-    const rows=visible.filter(c=>!c.reversed_at);
-    const pending=rows.filter(c=>!c.paid_at).reduce((s,c)=>s+Number(c.amount),0);
-    const paid=rows.filter(c=>c.paid_at).reduce((s,c)=>s+Number(c.amount),0);
-    document.getElementById("page-content").innerHTML=`${pageHead(isManager?"Comissões da equipe":"Minhas comissões",isManager?"Comissões pendentes e pagamentos de cada vendedor.":"Valores calculados e congelados no momento de cada venda.")}<div class="grid stats">${stat("Pendente",money(pending),"Aguardando pagamento")}${stat("Pago",money(paid),"Pagamentos registrados")}${stat("Acumulada",money(pending+paid),"Comissões não estornadas")}</div><div class="panel"><div class="panel-head"><h2>Detalhamento</h2>${isManager?'<button class="button yellow" id="pay-selected">Marcar selecionadas como pagas</button>':""}</div><div class="panel-body"><div class="table-wrap"><table><thead><tr>${isManager?"<th></th><th>Vendedor</th>":""}<th>Venda</th><th>Data</th><th>Comissão</th><th>Status</th></tr></thead><tbody>${rows.map(c=>`<tr>${isManager?`<td>${!c.paid_at&&Number(c.amount)>=0?`<input type="checkbox" data-commission-id="${esc(c.id)}">`:""}</td><td>${esc(profileById.get(c.seller_id)?.name||"")}</td>`:""}<td>${esc(saleById.get(c.sale_id)?.number||c.sale_id.slice(0,8))}</td><td>${dateTime(c.created_at)}</td><td>${money(c.amount)}</td><td><span class="badge ${c.paid_at?"":"warn"}">${c.paid_at?"Paga":Number(c.amount)<0?"Ajuste pendente":"Pendente"}</span></td></tr>`).join("")||`<tr><td colspan="${isManager?6:4}" class="empty">Nenhuma comissão registrada.</td></tr>`}</tbody></table></div></div></div>`;
+    const pending=filtered.filter(c=>!c.paid_at).reduce((s,c)=>s+Number(c.amount),0);
+    const paid=filtered.filter(c=>c.paid_at).reduce((s,c)=>s+Number(c.amount),0);
+    const commissionTotal=pending+paid;
+    const frequencyKey = employeeAccount?.pay_frequency;
+    const frequencyPeriod = ({DAILY:"today",WEEKLY:"week",FORTNIGHTLY:"fortnight",MONTHLY:"month"}[frequencyKey]);
+    const baseMatches = employeeAccount && (employeeAccount.compensation_type === "DAILY" ? period === "today" : frequencyPeriod===period && ["FIXED","FIXED_COMMISSION"].includes(employeeAccount.compensation_type));
+    const baseLabel = employeeAccount?.compensation_type === "DAILY" ? "Diária combinada" : ({DAILY:"Base diária",WEEKLY:"Base semanal",FORTNIGHTLY:"Base quinzenal",MONTHLY:"Base mensal"}[frequencyKey] || "Base contratada");
+    const rows=filtered.map(c=>`<tr>${canManagePayments?`<td>${!c.paid_at&&Number(c.amount)>=0?`<input type="checkbox" data-commission-id="${esc(c.id)}" aria-label="Selecionar comissão ${money(c.amount)}">`:""}</td>`:""}${isManager?`<td>${esc(profileById.get(c.seller_id)?.name||"")}</td>`:""}<td>${esc(saleById.get(c.sale_id)?.number||c.sale_id.slice(0,8))}</td><td>${dateTime(c.created_at)}</td><td>${money(c.amount)}</td><td><span class="badge ${c.paid_at?"":"warn"}">${c.paid_at?"Paga":"Pendente"}</span></td></tr>`).join("");
+    document.getElementById("page-content").innerHTML=`${pageHead(isManager?"Comissões da equipe":"Meus ganhos",isManager?"Consulte as comissões de todos os vendedores.":"Veja suas comissões por dia, semana, quinzena ou mês.")}<div class="panel"><div class="panel-body"><div class="toolbar"><label class="field">Período<select id="commission-period"><option value="today" ${period==="today"?"selected":""}>Hoje</option><option value="week" ${period==="week"?"selected":""}>Últimos 7 dias</option><option value="fortnight" ${period==="fortnight"?"selected":""}>Últimos 14 dias</option><option value="month" ${period==="month"?"selected":""}>Este mês</option><option value="all" ${period==="all"?"selected":""}>Todo o período</option></select></label></div><div class="grid stats">${stat("Comissão gerada",money(commissionTotal),"No período selecionado")}${stat("Pendente",money(pending),"Ainda não paga")}${stat("Já paga",money(paid),"Pagamentos confirmados")}${baseMatches?stat(baseLabel,money(employeeAccount.agreed_amount),"Valor combinado para este ciclo"):stat("Remuneração fixa",employeeAccount?money(employeeAccount.agreed_amount):"—",employeeAccount?`${({DAILY:"Diária",WEEKLY:"Semanal",FORTNIGHTLY:"Quinzenal",MONTHLY:"Mensal"}[frequencyKey]||"Periodicidade não definida")} · não somada à comissão`:"Sem remuneração fixa cadastrada")}</div><div class="notice" style="margin:12px 0">A comissão é calculada a partir das vendas registradas. O valor fixo/diária é exibido separadamente; diárias e pagamentos só são confirmados após o gerente registrar o período trabalhado e o pagamento.</div></div></div><div class="panel" style="margin-top:14px"><div class="panel-head"><h2>Detalhamento</h2>${canManagePayments?'<button class="button yellow" id="pay-selected">Marcar selecionadas como pagas</button>':""}</div><div class="panel-body"><div class="table-wrap"><table><thead><tr>${canManagePayments?"<th></th>":""}${isManager?"<th>Vendedor</th>":""}<th>Venda</th><th>Data</th><th>Comissão</th><th>Status</th></tr></thead><tbody>${rows||`<tr><td colspan="${4+(isManager?1:0)+(canManagePayments?1:0)}" class="empty">Nenhuma comissão encontrada neste período.</td></tr>`}</tbody></table></div></div></div>`;
+    document.getElementById("commission-period").addEventListener("change",event=>{location.hash=`#comissoes?period=${encodeURIComponent(event.target.value)}`;});
     document.getElementById("pay-selected")?.addEventListener("click",async()=>{
       const ids=[...document.querySelectorAll("[data-commission-id]:checked")].map(node=>node.dataset.commissionId);
       if(!ids.length)return toast("Selecione ao menos uma comissão pendente.",true);
@@ -710,10 +789,12 @@
   }
 
   async function renderMyPayments() {
-    const {data:employee,error:employeeError}=await supabase.from("employees").select("id").eq("profile_id",authUser.id).maybeSingle();
+    const {data:employee,error:employeeError}=await supabase.from("employees").select("id,job_title,compensation_type,agreed_amount,pay_frequency,hire_date").eq("profile_id",authUser.id).maybeSingle();
     if(employeeError)throw employeeError;
     const payments=employee?await query(supabase.from("employee_payments").select("*").eq("employee_id",employee.id).order("created_at",{ascending:false})): [];
-    document.getElementById("page-content").innerHTML=`${pageHead("Meus pagamentos","Consulte os pagamentos registrados pelo gerente.")}<div class="panel"><div class="panel-body"><div class="table-wrap"><table><thead><tr><th>Período</th><th>Salário / base</th><th>Comissão</th><th>Bonificação</th><th>Descontos</th><th>Total</th><th>Data de registro</th></tr></thead><tbody>${payments.map(p=>`<tr><td>${dateOnly(p.period_start)} – ${dateOnly(p.period_end)}</td><td>${money(p.base_amount)}</td><td>${money(p.commission)}</td><td>${money(p.bonus)}</td><td>${money(Number(p.advance)+Number(p.deductions))}</td><td><b>${money(p.total)}</b></td><td>${dateTime(p.created_at)}</td></tr>`).join("")||`<tr><td colspan="7" class="empty">Nenhum pagamento encontrado.</td></tr>`}</tbody></table></div></div></div>`;
+    const frequencyLabel = ({DAILY:"Diária",WEEKLY:"Semanal",FORTNIGHTLY:"Quinzenal",MONTHLY:"Mensal"}[employee?.pay_frequency] || "Não definida");
+    const compensationLabel = ({COMMISSION:"Somente comissão",FIXED:"Valor fixo",FIXED_COMMISSION:"Fixo + comissão",DAILY:"Diária"}[employee?.compensation_type] || employee?.compensation_type || "Não definido");
+    document.getElementById("page-content").innerHTML=`${pageHead("Meus ganhos e pagamentos","Acompanhe suas comissões, o valor contratado e os pagamentos confirmados.")}<div class="grid stats">${stat("Modelo de remuneração",compensationLabel,"Conforme cadastro da equipe")}${stat("Periodicidade",frequencyLabel,"Frequência combinada")}${stat("Valor contratado",money(employee?.agreed_amount||0),"Base informada pelo gerente")}${stat("Pagamentos registrados",money(payments.reduce((sum,p)=>sum+Number(p.total||0),0)),"Histórico confirmado")}</div><div class="notice" style="margin-bottom:14px">Os valores desta tela são informativos. O pagamento só é considerado confirmado quando aparece no histórico abaixo. Diárias dependem do registro dos dias trabalhados pelo gerente.</div><div class="panel"><div class="panel-body"><div class="table-wrap"><table><thead><tr><th>Período</th><th>Salário / base</th><th>Comissão</th><th>Bonificação</th><th>Descontos</th><th>Total</th><th>Data de registro</th></tr></thead><tbody>${payments.map(p=>`<tr><td>${dateOnly(p.period_start)} – ${dateOnly(p.period_end)}</td><td>${money(p.base_amount)}</td><td>${money(p.commission)}</td><td>${money(p.bonus)}</td><td>${money(Number(p.advance)+Number(p.deductions))}</td><td><b>${money(p.total)}</b></td><td>${dateTime(p.created_at)}</td></tr>`).join("")||`<tr><td colspan="7" class="empty">Nenhum pagamento encontrado.</td></tr>`}</tbody></table></div></div></div>`;
   }
 
   async function inviteUser(formData) {
@@ -741,12 +822,12 @@
     ]);
     const investorProfileIds = new Set(existingInvestors.map(item => item.profile_id));
     const promotableProfiles = profiles.filter(item => item.active && !investorProfileIds.has(item.id));
-    document.getElementById("page-content").innerHTML=`${pageHead("Equipe","Convide vendedores e registre os pagamentos dos funcionários.")}<div class="grid columns"><section class="panel"><div class="panel-head"><h2>Convidar funcionário</h2></div><div class="panel-body"><form id="invite-seller" class="stack"><div class="field"><label>Nome</label><input name="name" required minlength="2"></div><div class="field"><label>E-mail</label><input name="email" type="email" required></div><div class="field"><label>Cargo</label><input name="job_title" value="Vendedor" required></div><div class="field"><label>Remuneração</label><select name="compensation_type"><option value="COMMISSION">Comissão</option><option value="FIXED">Salário fixo</option><option value="FIXED_COMMISSION">Fixo + comissão</option><option value="DAILY">Diária</option></select></div><div class="field"><label>Valor acordado (R$)</label><input name="agreed_amount" type="number" min="0" step=".01" value="0"></div><button class="button blue">ENVIAR CONVITE</button><small class="muted">O convite de acesso é enviado pelo Supabase Auth. Configure SMTP para uso em produção.</small></form><hr style="border:0;border-top:1px solid var(--line);margin:18px 0"><h2 style="font:700 13px Manrope;color:var(--navy)">Registrar pagamento</h2><form id="employee-payment" class="stack" style="margin-top:12px"><div class="field"><label>Funcionário</label><select name="employee_id" required>${employees.map(e=>`<option value="${esc(e.id)}">${esc(e.profiles?.name||"")}</option>`).join("")}</select></div><div class="form-grid"><div class="field"><label>Início do período</label><input name="period_start" type="date" required></div><div class="field"><label>Fim do período</label><input name="period_end" type="date" required></div></div><div class="form-grid"><div class="field"><label>Base / salário</label><input name="base_amount" type="number" min="0" step=".01" value="0"></div><div class="field"><label>Comissão</label><input name="commission" type="number" min="0" step=".01" value="0"></div><div class="field"><label>Bônus</label><input name="bonus" type="number" min="0" step=".01" value="0"></div><div class="field"><label>Adiantamentos</label><input name="advance" type="number" min="0" step=".01" value="0"></div><div class="field"><label>Descontos</label><input name="deductions" type="number" min="0" step=".01" value="0"></div><div class="field"><label>Forma</label><select name="method"><option>PIX</option><option>Dinheiro</option><option>Transferência</option></select></div></div><button class="button yellow">REGISTRAR PAGAMENTO</button></form></div></section><section class="panel"><div class="panel-head"><h2>Promover usuário a investidor</h2></div><div class="panel-body"><p class="muted">A promoção cria o vínculo de investidor sem alterar o perfil atual do usuário (vendedor, gerente ou outro).</p><form id="promote-investor" class="stack"><div class="field"><label>Usuário</label><select name="profile_id" required>${promotableProfiles.map(item=>`<option value="${esc(item.id)}">${esc(item.name)} · ${esc(item.email)} · ${esc(roleNames[item.role]||item.role)}</option>`).join("")}</select></div><div class="field"><label>Participação inicial (%)</label><input name="share_percent" type="number" min="0" max="100" step=".01" value="0" required></div><button class="button blue" ${promotableProfiles.length?"":"disabled"}>PROMOVER A INVESTIDOR</button></form></div></section><section class="panel"><div class="panel-head"><h2>Funcionários cadastrados</h2></div><div class="panel-body"><div class="table-wrap"><table><thead><tr><th>Nome</th><th>E-mail</th><th>Cargo</th><th>Remuneração</th><th>Status</th></tr></thead><tbody>${employees.map(e=>`<tr><td>${esc(e.profiles?.name||"")}</td><td>${esc(e.profiles?.email||"")}</td><td>${esc(e.job_title)}</td><td>${esc(e.compensation_type)} · ${money(e.agreed_amount)}</td><td><span class="badge">${e.active?"Ativo":"Inativo"}</span></td></tr>`).join("")||`<tr><td colspan="5" class="empty">Nenhum funcionário cadastrado.</td></tr>`}</tbody></table></div></div></section></div>`;
+    document.getElementById("page-content").innerHTML=`${pageHead("Equipe","Convide vendedores e registre os pagamentos dos funcionários.")}<div class="grid columns"><section class="panel"><div class="panel-head"><h2>Convidar funcionário</h2></div><div class="panel-body"><form id="invite-seller" class="stack"><div class="field"><label>Nome</label><input name="name" required minlength="2"></div><div class="field"><label>E-mail</label><input name="email" type="email" required></div><div class="field"><label>Cargo</label><input name="job_title" value="Vendedor" required></div><div class="field"><label>Como será remunerado?</label><select name="compensation_type"><option value="COMMISSION">Somente comissão</option><option value="FIXED">Valor fixo</option><option value="FIXED_COMMISSION">Fixo + comissão</option><option value="DAILY">Diária</option></select></div><div class="field"><label>Frequência de pagamento</label><select name="pay_frequency"><option value="DAILY">Diariamente</option><option value="WEEKLY">Semanalmente</option><option value="FORTNIGHTLY">Quinzenalmente</option><option value="MONTHLY" selected>Mensalmente</option></select></div><div class="field"><label>Valor combinado por período (R$)</label><input name="agreed_amount" type="number" min="0" step=".01" value="0" required></div><button class="button blue">ENVIAR CONVITE</button><small class="muted">A comissão das vendas é registrada separadamente. Diárias dependem do registro dos dias trabalhados.</small></form><hr style="border:0;border-top:1px solid var(--line);margin:18px 0"><h2 style="font:700 13px Manrope;color:var(--navy)">Registrar pagamento</h2><form id="employee-payment" class="stack" style="margin-top:12px"><div class="field"><label>Funcionário</label><select name="employee_id" required>${employees.map(e=>`<option value="${esc(e.id)}" data-agreed-amount="${Number(e.agreed_amount||0)}" data-compensation-type="${esc(e.compensation_type)}" data-frequency="${esc(e.pay_frequency||"")}">${esc(e.profiles?.name||"")}</option>`).join("")}</select></div><div class="form-grid"><div class="field"><label>Início do período</label><input name="period_start" type="date" required></div><div class="field"><label>Fim do período</label><input name="period_end" type="date" required></div></div><div class="form-grid"><div class="field"><label>Dias trabalhados (para diária)</label><input name="days_worked" id="employee-days-worked" type="number" min="0" step="1" value="0"></div><div class="field"><label>Base / salário do período</label><input name="base_amount" id="employee-base-amount" type="number" min="0" step=".01" value="0"></div><div class="field"><label>Comissão</label><input name="commission" type="number" min="0" step=".01" value="0"></div><div class="field"><label>Bônus</label><input name="bonus" type="number" min="0" step=".01" value="0"></div><div class="field"><label>Adiantamentos</label><input name="advance" type="number" min="0" step=".01" value="0"></div><div class="field"><label>Descontos</label><input name="deductions" type="number" min="0" step=".01" value="0"></div><div class="field"><label>Forma</label><select name="method"><option>PIX</option><option>Dinheiro</option><option>Transferência</option></select></div></div><button class="button yellow">REGISTRAR PAGAMENTO</button></form></div></section><section class="panel"><div class="panel-head"><h2>Promover usuário a investidor</h2></div><div class="panel-body"><p class="muted">A promoção cria o vínculo de investidor sem alterar o perfil atual do usuário (vendedor, gerente ou outro).</p><form id="promote-investor" class="stack"><div class="field"><label>Usuário</label><select name="profile_id" required>${promotableProfiles.map(item=>`<option value="${esc(item.id)}">${esc(item.name)} · ${esc(item.email)} · ${esc(roleNames[item.role]||item.role)}</option>`).join("")}</select></div><button class="button blue" ${promotableProfiles.length?"":"disabled"}>PROMOVER A INVESTIDOR</button></form></div></section><section class="panel"><div class="panel-head"><h2>Funcionários cadastrados</h2></div><div class="panel-body"><div class="table-wrap"><table><thead><tr><th>Nome</th><th>E-mail</th><th>Cargo</th><th>Remuneração</th><th>Pagamento</th><th>Status</th></tr></thead><tbody>${employees.map(e=>`<tr><td>${esc(e.profiles?.name||"")}</td><td>${esc(e.profiles?.email||"")}</td><td>${esc(e.job_title)}</td><td>${esc(e.compensation_type)} · ${money(e.agreed_amount)}</td><td>${({DAILY:"Diário",WEEKLY:"Semanal",FORTNIGHTLY:"Quinzenal",MONTHLY:"Mensal"}[e.pay_frequency]||"Não definido")}</td><td><span class="badge">${e.active?"Ativo":"Inativo"}</span></td></tr>`).join("")||`<tr><td colspan="6" class="empty">Nenhum funcionário cadastrado.</td></tr>`}</tbody></table></div></div></section></div>`;
     document.getElementById("promote-investor")?.addEventListener("submit", async event => {
       event.preventDefault(); const form=event.currentTarget; const fd=new FormData(form); const profileRow=profiles.find(item=>item.id===fd.get("profile_id"));
       if(!profileRow) return toast("Selecione um usuário válido.", true);
       try {
-        await query(supabase.from("investors").insert({profile_id:profileRow.id,name:profileRow.name,share_percent:Number(fd.get("share_percent")),capital_investido:0,active:true}));
+        await query(supabase.from("investors").insert({profile_id:profileRow.id,name:profileRow.name,email:profileRow.email,share_percent:0,capital_investido:0,active:true}));
         const permissions={...(profileRow.permissions||{}),"dashboard.read":true,"investors.read":true};
         await query(supabase.from("profiles").update({permissions}).eq("id",profileRow.id));
         toast("Vínculo de investidor criado. O perfil original foi preservado."); await renderEmployees();
@@ -754,13 +835,27 @@
     });
     document.getElementById("invite-seller").addEventListener("submit",async(event)=>{
       event.preventDefault();const form=event.currentTarget;const fd=new FormData(form);const button=form.querySelector("button");button.disabled=true;
-      try{await inviteUser(fd);const {data:profileData,error}=await supabase.from("profiles").select("id").eq("email",String(fd.get("email")).toLowerCase()).maybeSingle();if(error)throw error;if(profileData)await query(supabase.from("employees").insert({profile_id:profileData.id,job_title:fd.get("job_title"),compensation_type:fd.get("compensation_type"),agreed_amount:Number(fd.get("agreed_amount"))}));toast("Convite enviado pelo Supabase Auth.");await renderEmployees();}
+      try{await inviteUser(fd);const {data:profileData,error}=await supabase.from("profiles").select("id").eq("email",String(fd.get("email")).toLowerCase()).maybeSingle();if(error)throw error;if(profileData)await query(supabase.from("employees").insert({profile_id:profileData.id,job_title:fd.get("job_title"),compensation_type:fd.get("compensation_type"),agreed_amount:Number(fd.get("agreed_amount")),pay_frequency:fd.get("pay_frequency")}));toast("Convite enviado pelo Supabase Auth.");await renderEmployees();}
       catch(error){toast(friendlyError(error),true);}
       finally{button.disabled=false;}
     });
+    const paymentEmployeeSelect = document.querySelector('#employee-payment select[name="employee_id"]');
+    const paymentBaseInput = document.getElementById("employee-base-amount");
+    const paymentDaysInput = document.getElementById("employee-days-worked");
+    const updateEmployeeBase = () => {
+      const selected = paymentEmployeeSelect?.selectedOptions?.[0];
+      if (!selected || !paymentBaseInput) return;
+      const agreed = Number(selected.dataset.agreedAmount || 0);
+      paymentBaseInput.value = selected.dataset.compensationType === "DAILY"
+        ? (agreed * Number(paymentDaysInput?.value || 0)).toFixed(2)
+        : agreed.toFixed(2);
+    };
+    paymentEmployeeSelect?.addEventListener("change", updateEmployeeBase);
+    paymentDaysInput?.addEventListener("input", updateEmployeeBase);
+    updateEmployeeBase();
     document.getElementById("employee-payment").addEventListener("submit",async(event)=>{
       event.preventDefault();const fd=new FormData(event.currentTarget);
-      try{const base=Number(fd.get("base_amount")),commission=Number(fd.get("commission")),bonus=Number(fd.get("bonus")),advance=Number(fd.get("advance")),deductions=Number(fd.get("deductions"));const total=base+commission+bonus-advance-deductions;if(total<0)throw new Error("O valor total não pode ser negativo.");await query(supabase.from("employee_payments").insert({employee_id:fd.get("employee_id"),period_start:fd.get("period_start"),period_end:fd.get("period_end"),base_amount:base,commission,bonus,advance,deductions,total,method:fd.get("method")}));toast("Pagamento registrado.");await renderEmployees();}
+      try{const selectedEmployee = paymentEmployeeSelect?.selectedOptions?.[0];const daysWorked=Number(fd.get("days_worked")||0);if(selectedEmployee?.dataset.compensationType==="DAILY"&&(!Number.isInteger(daysWorked)||daysWorked<1))throw new Error("Informe quantos dias foram trabalhados para calcular a diária.");const base=Number(fd.get("base_amount")),commission=Number(fd.get("commission")),bonus=Number(fd.get("bonus")),advance=Number(fd.get("advance")),deductions=Number(fd.get("deductions"));const total=base+commission+bonus-advance-deductions;if(total<0)throw new Error("O valor total não pode ser negativo.");await query(supabase.from("employee_payments").insert({employee_id:fd.get("employee_id"),period_start:fd.get("period_start"),period_end:fd.get("period_end"),base_amount:base,commission,bonus,advance,deductions,total,method:fd.get("method")}));toast("Pagamento registrado.");await renderEmployees();}
       catch(error){toast(friendlyError(error),true);}
     });
   }
@@ -808,70 +903,133 @@
     const sales = (await getSales(1000)).filter(sale => sale.status === "COMPLETED");
     const investors = has("investors.read") ? await query(supabase.from("investors").select("id,name").order("name")) : [];
     const selected = new URLSearchParams(location.hash.split("?")[1] || "").get("investor") || "all";
-    const filtered = selected === "all" ? sales : sales.filter(s => s.investor_id === selected || s.investor?.id === selected);
-    const rows = filtered.map(s => {
-      const value = Number(s.total || 0), cost = Number(s.cost_total || 0), commission = Number(s.commission_total || 0);
-      const investorName = s.investor_name || s.investor?.name || investors.find(i => i.id === s.investor_id)?.name || "—";
-      return `<tr><td>${esc(s.number || s.id)}</td><td>${dateTime(s.created_at)}</td><td>${esc(investorName)}</td><td>${money(value)}</td><td>${has("finance.read") ? money(cost) : "—"}</td><td>${money(commission)}</td><td>${has("finance.read") ? `<b>${money(value-cost-commission)}</b>` : "—"}</td></tr>`;
-    }).join("");
-    const totals = filtered.reduce((a,s) => { a.value += Number(s.total||0); a.cost += Number(s.cost_total||0); a.commission += Number(s.commission_total||0); return a; }, {value:0,cost:0,commission:0});
-    document.getElementById("page-content").innerHTML = `${pageHead("Relatório de vendas", "Valores consolidados por venda, investidor, custo e comissão.")}
+    const selectedInvestors = selected === "all" ? investors : investors.filter(i=>i.id===selected);
+    const attributionUnavailable = sales.some(s=>s.status==="COMPLETED") && !salesHaveInvestorAttribution(sales);
+    const reportLines = selectedInvestors.flatMap(investor => {
+      const result = getInvestorSaleLines(sales, investor.id);
+      return result.lines.map(line=>({...line,investor_name:investor.name}));
+    });
+    const totals = reportLines.reduce((acc,line)=>{
+      if(Number.isFinite(line.value))acc.value+=line.value;else acc.valueComplete=false;
+      if(Number.isFinite(line.cost))acc.cost+=line.cost;else acc.costComplete=false;
+      if(Number.isFinite(line.commission))acc.commission+=line.commission;else acc.commissionComplete=false;
+      if(Number.isFinite(line.net))acc.net+=line.net;else acc.netComplete=false;
+      return acc;
+    },{value:0,cost:0,commission:0,net:0,valueComplete:true,costComplete:true,commissionComplete:true,netComplete:true});
+    const rows = reportLines.map(line=>`<tr><td>${esc(line.sale_number)}</td><td>${dateTime(line.created_at)}</td><td>${esc(line.investor_name)}</td><td>${esc(line.product_name)} · ${line.quantity} un.</td><td>${Number.isFinite(line.value)?money(line.value):"—"}</td><td>${Number.isFinite(line.cost)?money(line.cost):"—"}</td><td>${Number.isFinite(line.commission)?money(line.commission):"—"}</td><td>${Number.isFinite(line.net)?`<b>${money(line.net)}</b>`:"—"}</td></tr>`).join("");
+    document.getElementById("page-content").innerHTML = `${pageHead("Relatório de vendas", "Resultado detalhado por produto e investidor: venda, custo, comissão e líquido.")}
       <section class="panel"><div class="panel-body"><div class="toolbar"><label class="field">Investidor<select id="report-investor"><option value="all">Todos os investidores</option>${investors.map(i=>`<option value="${esc(i.id)}" ${selected===i.id?"selected":""}>${esc(i.name)}</option>`).join("")}</select></label><button class="button light" id="export-report">Exportar Excel</button></div>
-      <div class="grid stats">${stat("Valor das vendas",money(totals.value),`${filtered.length} vendas concluídas`)}${stat("Custo",has("finance.read")?money(totals.cost):"Restrito","Custo congelado nas vendas")}${stat("Comissão",money(totals.commission),"Comissões registradas")}${stat("Líquido",has("finance.read")?money(totals.value-totals.cost-totals.commission):"Restrito","Venda − custo − comissão")}</div>
-      <div class="table-wrap"><table><thead><tr><th>Venda</th><th>Data</th><th>Investidor</th><th>Valor da venda</th><th>Custo</th><th>Comissão</th><th>Líquido</th></tr></thead><tbody>${rows || `<tr><td colspan="7" class="empty">Nenhuma venda encontrada para o filtro.</td></tr>`}</tbody></table></div></div></section>`;
+      <div class="grid stats">${stat("Valor das vendas",!attributionUnavailable&&totals.valueComplete?money(totals.value):"—",`${reportLines.length} itens vendidos`)}${stat("Custo",!attributionUnavailable&&totals.costComplete?money(totals.cost):"—","Custo registrado por item")}${stat("Comissão",!attributionUnavailable&&totals.commissionComplete?money(totals.commission):"—","Comissão atribuída por item")}${stat("Líquido",!attributionUnavailable&&totals.netComplete?money(totals.net):"—","Venda − custo − comissão")}</div>
+      <div class="table-wrap"><table><thead><tr><th>Venda</th><th>Data</th><th>Investidor</th><th>Produto</th><th>Valor da venda</th><th>Custo</th><th>Comissão</th><th>Líquido</th></tr></thead><tbody>${rows || `<tr><td colspan="8" class="empty">Nenhuma venda com investidor identificado foi encontrada.</td></tr>`}</tbody></table></div></div></section>
+      <div class="notice" style="margin-top:12px">${attributionUnavailable?"O banco ainda não retorna o investidor em cada item das vendas. Os totais ficam indisponíveis até a correção da RPC read_sales.":"Para vendas com vários investidores no mesmo carrinho, o banco precisa retornar o investidor, custo e comissão em cada item vendido. Itens sem esses dados não são atribuídos artificialmente."}</div>`;
     document.getElementById("report-investor").addEventListener("change", event => { const value=event.target.value; location.hash = value === "all" ? "#relatorios" : `#relatorios?investor=${encodeURIComponent(value)}`; });
-    document.getElementById("export-report").addEventListener("click", () => downloadXlsx("relatorio-vendas", filtered.map(s=>({Venda:s.number||s.id,Data:dateTime(s.created_at),Investidor:s.investor_name||s.investor?.name||investors.find(i=>i.id===s.investor_id)?.name||"—",Valor:Number(s.total||0),Custo:Number(s.cost_total||0),Comissão:Number(s.commission_total||0),Líquido:Number(s.total||0)-Number(s.cost_total||0)-Number(s.commission_total||0)})), "Vendas"));
+    document.getElementById("export-report").addEventListener("click", () => downloadXlsx("relatorio-vendas", reportLines.map(line=>({Venda:line.sale_number,Data:dateTime(line.created_at),Investidor:line.investor_name,Produto:line.product_name,Quantidade:line.quantity,Valor:Number.isFinite(line.value)?line.value:"",Custo:Number.isFinite(line.cost)?line.cost:"",Comissão:Number.isFinite(line.commission)?line.commission:"",Líquido:Number.isFinite(line.net)?line.net:""})), "Vendas"));
+  }
+
+  function salesHaveInvestorAttribution(sales) {
+    return sales.some(sale => sale.status === "COMPLETED" && (
+      (Array.isArray(sale.items) && sale.items.some(item => item.investor_id || item.product_investor_id || item.product?.investor_id || item.products?.investor_id)) ||
+      (Array.isArray(sale.items) && sale.items.length === 1 && sale.investor_id)
+    ));
+  }
+
+  function getInvestorSaleLines(sales, investorId) {
+    const lines = [];
+    let incomplete = false;
+    for (const sale of sales) {
+      if (sale.status !== "COMPLETED") continue;
+      const items = Array.isArray(sale.items) ? sale.items : [];
+      for (const item of items) {
+        const itemInvestorId = item.investor_id || item.product_investor_id || item.product?.investor_id || item.products?.investor_id || null;
+        const quantity = Number(item.quantity || 1);
+        const belongsToInvestor = itemInvestorId
+          ? itemInvestorId === investorId
+          : items.length === 1 && sale.investor_id === investorId;
+        if (!belongsToInvestor) continue;
+        const valueRaw = item.net_total ?? item.line_total ?? item.total ?? item.subtotal;
+        const unitPrice = item.unit_price ?? item.sale_price ?? item.price;
+        const value = valueRaw != null ? Number(valueRaw) : unitPrice != null ? Number(unitPrice) * quantity : (items.length === 1 && sale.total != null ? Number(sale.total) : null);
+        const costRaw = item.cost_total ?? item.total_cost;
+        const unitCost = item.unit_cost ?? item.cost_price;
+        const cost = costRaw != null ? Number(costRaw) : unitCost != null ? Number(unitCost) * quantity : (items.length === 1 && sale.cost_total != null ? Number(sale.cost_total) : null);
+        const commissionRaw = item.commission_total ?? item.commission_amount;
+        const commission = commissionRaw != null ? Number(commissionRaw) : (items.length === 1 && sale.commission_total != null ? Number(sale.commission_total) : null);
+        if (![value,cost,commission].every(Number.isFinite)) incomplete = true;
+        lines.push({
+          sale_id: sale.id, sale_number: sale.number || sale.id,
+          created_at: sale.created_at,
+          product_name: item.product_name || item.name || item.product?.name || item.products?.name || "Produto vendido",
+          quantity, value, cost, commission,
+          net: [value,cost,commission].every(Number.isFinite) ? value-cost-commission : null
+        });
+      }
+    }
+    return { lines, incomplete };
   }
 
   async function renderInvestors() {
-    const investors=await query(supabase.from("investors").select("*,profiles(name,email)").order("name"));
-    const manager=userRole()==="MANAGER";
-    const total=investors.reduce((sum,i)=>sum+Number(i.share_percent),0);
-    const investorIds=investors.map(i=>i.id);
-    const [contributions,distributions]=investorIds.length?await Promise.all([
-      query(supabase.from("investor_contributions").select("id,investor_id,amount,note,created_at").in("investor_id",investorIds).order("created_at",{ascending:false})),
-      query(supabase.from("investor_distributions").select("id,investor_id,amount,period_start,period_end,created_at").in("investor_id",investorIds).order("created_at",{ascending:false}))
-    ]):[[],[]];
-    let netProfit=null;
-    if(has("finance.read")&&(has("sales.read.all")||has("sales.read.own"))){
-      const [sales,expenses]=await Promise.all([
-        getSales(1000),
-        query(supabase.from("expenses").select("amount"))
-      ]);
-      netProfit=sales.filter(s=>s.status==="COMPLETED").reduce((sum,s)=>sum+Number(s.total)-Number(s.cost_total||0)-Number(s.commission_total||0),0)
-        -expenses.reduce((sum,e)=>sum+Number(e.amount),0);
-    }
-    const movementRows = [...contributions.map(item=>({...item,type:"CONTRIBUTION"})), ...distributions.map(item=>({...item,type:"DISTRIBUTION",note:""}))].sort((a,b)=>new Date(b.created_at)-new Date(a.created_at));
-    const profileById = new Map(investors.map(i => [i.profile_id, { name: i.name, email: i.profiles?.email }]));
+    const manager = userRole() === "MANAGER";
+    const canAnalyzeAll = manager || hasInvestorAccess();
+    const [investors, products, sales] = await Promise.all([
+      query(supabase.from("investors").select("id,name,email,profile_id,active").order("name")),
+      getProducts(false),
+      has("sales.read.all") ? getSales(1000) : Promise.resolve([])
+    ]);
     const requestedInvestor = new URLSearchParams(location.hash.split("?")[1] || "").get("investor");
-    const myInvestor=investors.find(i=>i.profile_id===authUser.id);
-    const selectedInvestor = manager ? (investors.find(i=>i.id===requestedInvestor) || investors[0]) : myInvestor;
-    const myDistributions=distributions.filter(d=>d.investor_id===(manager?selectedInvestor?.id:myInvestor?.id));
-    const myReceived=myDistributions.reduce((sum,d)=>sum+Number(d.amount),0);
-    const myEntitlement=myInvestor&&netProfit!==null?netProfit*Number(myInvestor.share_percent)/100:null;
-    const selectedEntitlement=selectedInvestor&&netProfit!==null?netProfit*Number(selectedInvestor.share_percent)/100:null;
-    const stats=manager
-      ? `${stat("Investidores ativos",investors.filter(i=>i.active).length,"Participações cadastradas")}${stat("Investidor analisado",selectedInvestor?.name||"Nenhum",`${Number(selectedInvestor?.share_percent||0).toFixed(2)}% de participação`)}${stat("Lucro atribuído",selectedEntitlement===null?"—":money(selectedEntitlement),"Cálculo sobre lucro líquido consultável")}${stat("Saldo estimado",selectedEntitlement===null?"—":money(Math.max(0,selectedEntitlement-myReceived)),"Após distribuições registradas")}`
-      : `${stat("Sua participação",`${Number(myInvestor?.share_percent||0).toFixed(2)}%`,myInvestor?.name||"Vínculo de investidor pendente")}${stat("Lucro atribuído",myEntitlement===null?"—":money(myEntitlement),"Cálculo sobre lucro líquido consultável")}${stat("Distribuído",money(myReceived),"Distribuições confirmadas")}${stat("Saldo estimado",myEntitlement===null?"—":money(Math.max(0,myEntitlement-myReceived)),netProfit===null?"Solicite acesso ao financeiro e às vendas":"Valor estimado ainda não distribuído")}`;
-    document.getElementById("page-content").innerHTML=`${pageHead("Investidores","Participação societária, aportes e distribuições registradas.")}<div class="grid stats">${stats}</div><div class="grid columns"><section class="panel"><div class="panel-head"><h2>Participações</h2>${manager?'<button class="button light" id="edit-shares">Ajustar percentuais</button>':""}</div><div class="panel-body">${manager?`<div class="field"><label>Analisar investidor</label><select id="investor-view-select">${investors.map(i=>`<option value="${esc(i.id)}" ${selectedInvestor?.id===i.id?"selected":""}>${esc(i.name)}</option>`).join("")}</select></div>`:""}<div class="table-wrap"><table><thead><tr><th>Investidor</th><th>Participação</th><th>Capital investido</th><th>Status</th></tr></thead><tbody>${investors.map(i=>`<tr><td>${esc(i.name)}${i.profile_id===authUser.id?'<div class="sub-text">Sua conta</div>':""}</td><td>${Number(i.share_percent).toFixed(2)}%</td><td>${money(i.capital_investido)}</td><td><span class="badge">${i.active?"Ativo":"Inativo"}</span></td></tr>`).join("")||`<tr><td colspan="4" class="empty">Investidores ainda não cadastrados.</td></tr>`}</tbody></table></div>${manager?`<form id="investor-form" class="form-grid" style="margin-top:15px"><div class="field"><label>Nome</label><input name="name" required></div><div class="field"><label>E-mail da conta (opcional)</label><input name="email" type="email"></div><div class="field"><label>Participação inicial (%)</label><input name="share_percent" type="number" min="0" max="100" step=".01" required></div><div class="field"><label>Capital investido (R$)</label><input name="capital_invested" type="number" min="0" step=".01" value="0"></div><div class="field full"><button class="button blue">CADASTRAR INVESTIDOR</button></div></form>`:""}</div></section><section class="panel"><div class="panel-head"><h2>${manager?"Registrar aporte ou distribuição":"Seu histórico de aportes e distribuições"}</h2></div><div class="panel-body">${manager?`<form id="distribution-form" class="stack"><div class="field"><label>Investidor</label><select name="investor_id" required>${investors.filter(i=>i.active).map(i=>`<option value="${esc(i.id)}">${esc(i.name)}</option>`).join("")}</select></div><div class="field"><label>Tipo</label><select name="type"><option value="DISTRIBUTION">Distribuição de lucro</option><option value="CONTRIBUTION">Aporte</option></select></div><div class="field"><label>Valor (R$)</label><input name="amount" type="number" min=".01" step=".01" required></div><div class="form-grid"><div class="field"><label>Período início (distribuição)</label><input name="period_start" type="date"></div><div class="field"><label>Período fim (distribuição)</label><input name="period_end" type="date"></div></div><div class="field"><label>Observação</label><input name="note"></div><button class="button yellow">REGISTRAR MOVIMENTAÇÃO</button></form>`:`<div class="notice">O gerente confirma aportes e distribuições. Os valores exibidos são calculados a partir dos registros financeiros autorizados.</div>`}<div class="table-wrap" style="margin-top:15px"><table><thead><tr><th>Data</th><th>Investidor</th><th>Movimentação</th><th>Valor</th><th>Período</th></tr></thead><tbody>${movementRows.map(c=>`<tr><td>${dateTime(c.created_at)}</td><td>${esc(investors.find(i=>i.id===c.investor_id)?.name||profileById.get(c.investor_id)?.name||"")}</td><td>${esc(c.type==="DISTRIBUTION"?"Distribuição de lucro":"Aporte")}</td><td>${money(c.amount)}</td><td>${dateOnly(c.period_start)} – ${dateOnly(c.period_end)}</td></tr>`).join("")||`<tr><td colspan="5" class="empty">Nenhuma movimentação registrada.</td></tr>`}</tbody></table></div></div></section></div>`;
-    document.getElementById("investor-view-select")?.addEventListener("change", event => { location.hash = `#investidores?investor=${encodeURIComponent(event.target.value)}`; });
-    document.getElementById("investor-form")?.addEventListener("submit", async event => {
-      event.preventDefault(); const fd=new FormData(event.currentTarget);
+    const myInvestor = investors.find(i => i.profile_id === authUser.id) || investorAccount;
+    const selectedInvestorId = canAnalyzeAll ? (requestedInvestor || "all") : myInvestor?.id;
+    const selectedInvestors = selectedInvestorId === "all" ? investors : investors.filter(i=>i.id===selectedInvestorId);
+    const ownProducts = products.filter(p => selectedInvestors.some(i=>i.id===p.investor_id));
+    const stockUnits = ownProducts.reduce((sum,p)=>sum+(p.variants||[]).reduce((sub,v)=>sub+Number(v.quantity||0),0),0);
+    const lineResults = selectedInvestors.map(investor=>({investor,...getInvestorSaleLines(sales,investor.id)}));
+    const lines = lineResults.flatMap(result=>result.lines.map(line=>({...line,investor_name:result.investor.name})));
+    const incomplete = lineResults.some(result=>result.incomplete);
+    const attributionUnavailable = sales.some(s=>s.status==="COMPLETED") && !salesHaveInvestorAttribution(sales);
+    const totals = lines.reduce((acc,line)=>{
+      if (Number.isFinite(line.value)) acc.value += line.value; else acc.valueComplete=false;
+      if (Number.isFinite(line.cost)) acc.cost += line.cost; else acc.costComplete=false;
+      if (Number.isFinite(line.commission)) acc.commission += line.commission; else acc.commissionComplete=false;
+      if (Number.isFinite(line.net)) acc.net += line.net; else acc.netComplete=false;
+      return acc;
+    },{value:0,cost:0,commission:0,net:0,valueComplete:true,costComplete:true,commissionComplete:true,netComplete:true});
+    const investorNameById = new Map(investors.map(i=>[i.id,i.name]));
+    const productRows = ownProducts.map(p=>`<tr><td>${esc(investorNameById.get(p.investor_id)||"—")}</td><td><b>${esc(p.name)}</b><div class="sub-text">Código ${esc(p.code)} · ${esc(p.brand_name||"Sem marca")}</div></td><td>${p.variants.reduce((n,v)=>n+Number(v.quantity||0),0)}</td><td>${money(p.sale_price)}</td><td>${money(p.cost_price)}</td></tr>`).join("");
+    const saleRows = lines.map(line=>`<tr><td>${esc(line.investor_name)}</td><td>${esc(line.sale_number)}</td><td>${dateTime(line.created_at)}</td><td>${esc(line.product_name)} · ${line.quantity} un.</td><td>${Number.isFinite(line.value)?money(line.value):"—"}</td><td>${Number.isFinite(line.cost)?money(line.cost):"—"}</td><td>${Number.isFinite(line.commission)?money(line.commission):"—"}</td><td><b>${Number.isFinite(line.net)?money(line.net):"—"}</b></td></tr>`).join("");
+    const selector = canAnalyzeAll ? `<div class="field" style="max-width:380px;margin-bottom:16px"><label for="investor-view-select">Analisar investidor</label><select id="investor-view-select"><option value="all" ${selectedInvestorId==="all"?"selected":""}>Todos os investidores</option>${investors.map(i=>`<option value="${esc(i.id)}" ${selectedInvestorId===i.id?"selected":""}>${esc(i.name)}</option>`).join("")}</select></div>` : "";
+    const createForm = manager ? `<section class="panel" style="margin-top:14px"><div class="panel-head"><h2>Adicionar investidor</h2></div><div class="panel-body"><form id="investor-form" class="form-grid"><div class="field"><label>Nome completo</label><input name="name" required minlength="2" autocomplete="name"></div><div class="field"><label>E-mail</label><input name="email" type="email" required autocomplete="email"></div><input type="hidden" name="role" value="INVESTOR"><div class="field full"><small class="muted">Somente nome e e-mail. O investidor é vinculado aos produtos; não precisa informar capital ou percentual.</small></div><div class="field full"><button class="button blue">CADASTRAR E ENVIAR CONVITE</button></div></form></div></section>` : "";
+    document.getElementById("page-content").innerHTML = `${pageHead("Investidores","Cada investidor é responsável pelos produtos vinculados a ele. O resultado é calculado pelas vendas desses produtos.")}${selector}<div class="grid stats">${stat("Produtos vinculados",ownProducts.length,"Produtos sob responsabilidade do investidor")}${stat("Unidades em estoque",stockUnits,"Saldo atual dos produtos")}${stat("Valor vendido",!attributionUnavailable&&totals.valueComplete?money(totals.value):"—","Vendas atribuídas por item")}${stat("Custo",!attributionUnavailable&&totals.costComplete?money(totals.cost):"—","Custo registrado na venda")}${stat("Comissão",!attributionUnavailable&&totals.commissionComplete?money(totals.commission):"—","Comissão atribuída aos itens")}${stat("Líquido",!attributionUnavailable&&totals.netComplete?money(totals.net):"—","Venda − custo − comissão")}</div>${attributionUnavailable?'<div class="notice" style="margin-bottom:14px">O histórico de vendas ainda não informa o investidor de cada item. Por isso, o faturamento e o líquido não serão estimados até o banco retornar essa informação.</div>':""}${incomplete?'<div class="notice" style="margin-bottom:14px">Algumas vendas ainda não trazem custo ou comissão separados por produto. Esses valores ficam como indisponíveis para evitar um cálculo incorreto. O banco precisa retornar o investidor, o custo e a comissão em cada item vendido.</div>':""}<section class="panel"><div class="panel-head"><h2>Produtos ${selectedInvestorId==="all"?"de todos os investidores":"do investidor selecionado"}</h2></div><div class="panel-body"><div class="table-wrap"><table><thead><tr><th>Investidor</th><th>Produto</th><th>Estoque</th><th>Preço de venda</th><th>Custo atual</th></tr></thead><tbody>${productRows||'<tr><td colspan="5" class="empty">Nenhum produto vinculado ao filtro selecionado.</td></tr>'}</tbody></table></div></div></section><section class="panel" style="margin-top:14px"><div class="panel-head"><h2>Vendas dos produtos ${selectedInvestorId==="all"?"de todos os investidores":"do investidor selecionado"}</h2></div><div class="panel-body"><div class="table-wrap"><table><thead><tr><th>Investidor</th><th>Venda</th><th>Data</th><th>Produto</th><th>Venda</th><th>Custo</th><th>Comissão</th><th>Líquido</th></tr></thead><tbody>${saleRows||'<tr><td colspan="8" class="empty">Nenhuma venda com identificação de produto/investidor foi retornada pelo banco.</td></tr>'}</tbody></table></div></div></section>${createForm}`;
+    document.getElementById("investor-view-select")?.addEventListener("change",event=>{location.hash=event.target.value==="all"?"#investidores":`#investidores?investor=${encodeURIComponent(event.target.value)}`;});
+    document.getElementById("investor-form")?.addEventListener("submit", async event=>{
+      event.preventDefault();
+      const form=event.currentTarget, fd=new FormData(form), button=form.querySelector("button");
+      button.disabled=true;
+      let createdInvestorId=null, invitationSent=false;
       try {
-        const email=String(fd.get("email")||"").trim().toLowerCase();
-        let profileId=null;
-        if(email){ const found=await query(supabase.from("profiles").select("id").eq("email",email).maybeSingle()); profileId=found?.id||null; }
-        await query(supabase.from("investors").insert({name:String(fd.get("name")).trim(),email:email||null,profile_id:profileId,share_percent:Number(fd.get("share_percent")),capital_investido:Number(fd.get("capital_invested")||0),active:true}));
-        toast("Investidor cadastrado."); await renderInvestors();
-      } catch(error) { toast(friendlyError(error),true); }
-    });
-    document.getElementById("distribution-form")?.addEventListener("submit", async event => {
-      event.preventDefault(); const fd=new FormData(event.currentTarget), type=String(fd.get("type"));
-      try {
-        if(type==="DISTRIBUTION") await query(supabase.from("investor_distributions").insert({investor_id:fd.get("investor_id"),amount:Number(fd.get("amount")),period_start:fd.get("period_start")||null,period_end:fd.get("period_end")||null}));
-        else await query(supabase.from("investor_contributions").insert({investor_id:fd.get("investor_id"),amount:Number(fd.get("amount")),note:fd.get("note")||null}));
-        toast("Movimentação registrada."); await renderInvestors();
-      } catch(error) { toast(friendlyError(error),true); }
+        const name=String(fd.get("name")||"").trim(), email=String(fd.get("email")||"").trim().toLowerCase();
+        if(name.length<2||!email)throw new Error("Informe nome completo e e-mail.");
+        const existingInvestor=await supabase.from("investors").select("id").eq("email",email).maybeSingle();
+        if(existingInvestor.error)throw existingInvestor.error;
+        if(existingInvestor.data)throw new Error("Já existe um investidor cadastrado com este e-mail.");
+        const existingProfile=await supabase.from("profiles").select("id,permissions,role").eq("email",email).maybeSingle();
+        if(existingProfile.error)throw existingProfile.error;
+        const profileId=existingProfile.data?.id||null;
+        const inserted=await query(supabase.from("investors").insert({name,email,profile_id:profileId,share_percent:0,capital_investido:0,active:true}).select("id").single());
+        createdInvestorId=inserted.id;
+        if(profileId){
+          const permissions={...(existingProfile.data.permissions||{}),"dashboard.read":true,"investors.read":true};
+          await query(supabase.from("profiles").update({permissions}).eq("id",profileId));
+        } else {
+          await inviteUser(fd); invitationSent=true;
+          const invitedProfile=await supabase.from("profiles").select("id").eq("email",email).maybeSingle();
+          if(invitedProfile.error)throw invitedProfile.error;
+          if(invitedProfile.data?.id)await query(supabase.from("investors").update({profile_id:invitedProfile.data.id}).eq("id",createdInvestorId));
+        }
+        toast(profileId?"Investidor vinculado à conta existente. O perfil original foi preservado.":"Investidor cadastrado e convite enviado.");
+        await renderInvestors();
+      } catch(error) {
+        if(createdInvestorId&&!invitationSent){try{await query(supabase.from("investors").delete().eq("id",createdInvestorId));}catch(cleanupError){console.error("Investor rollback:",cleanupError);}}
+        toast(friendlyError(error),true);
+      } finally {button.disabled=false;}
     });
   }
 
